@@ -1,0 +1,57 @@
+name: Build Tools
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Build AudioExtractor
+      shell: cmd
+      run: |
+        cd AudioExtractor
+        C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /out:AudioExtractor.exe AudioExtractor.cs
+
+    - name: Build PlayerBridge
+      shell: cmd
+      run: |
+        cd PlayerBridge
+        C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /out:PlayerBridge.exe PlayerBridge.cs
+
+    - name: Upload AudioExtractor
+      uses: actions/upload-artifact@v4
+      with:
+        name: AudioExtractor
+        path: AudioExtractor/AudioExtractor.exe
+
+    - name: Upload PlayerBridge
+      uses: actions/upload-artifact@v4
+      with:
+        name: PlayerBridge
+        path: PlayerBridge/PlayerBridge.exe
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    
+    steps:
+    - name: Download all artifacts
+      uses: actions/download-artifact@v4
+
+    - name: Create Release
+      uses: softprops/action-gh-release@v2
+      with:
+        files: |
+          AudioExtractor/AudioExtractor.exe
+          PlayerBridge/PlayerBridge.exe

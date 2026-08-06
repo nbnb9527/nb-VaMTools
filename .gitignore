@@ -1,0 +1,11 @@
+# Compiled binaries
+*.exe
+
+# Build artifacts
+*.dll
+*.pdb
+
+# Visual Studio
+.vs/
+*.suo
+*.user
