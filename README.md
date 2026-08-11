@@ -1,134 +1,108 @@
 # nb-VaMTools
 
-Helper tools for VaM (Virt-A-Mate) plugins.
+VaM (Virt-A-Mate) 插件辅助工具集。
 
-VaM 插件辅助工具集。
-
----
-
-## Tools / 工具列表
-
-### AudioExtractor / 音频提取器
-
-Command-line tool to extract audio from video files. Used by FunTimelineLite / FunSequencer plugins for audio extraction.
-
-从视频中提取音频的命令行工具，用于 FunTimelineLite / FunSequencer 等插件的音频提取功能。
-
-**Usage / 用法：**
-```
-AudioExtractor.exe <video_path> <output_dir>
-```
-
-### PlayerBridge / PotPlayer 桥接控制器
-
-TCP control bridge for PotPlayer. Communicates with VaM plugins via TCP protocol to control playback (play/pause/seek/etc).
-
-PotPlayer 远程控制桥接程序，通过 TCP 协议与 VaM 插件通信，控制 PotPlayer 播放/暂停/跳转等操作。
-
-**TCP Port / 端口：** 9876 (default / 默认)
-
-**Supported Commands / 支持命令：**
-
-| Command / 命令 | Description / 说明 |
-|---------------|-------------------|
-| `PLAY` | Start playback / 开始播放 |
-| `PAUSE` | Pause playback / 暂停播放 |
-| `NEXT` | Next file / 下一个文件 |
-| `PREV` | Previous file / 上一个文件 |
-| `SEEK<ms>` | Jump to position in milliseconds / 跳转到指定毫秒位置 |
-| `POSITION` | Get current playback position / 获取当前播放位置 |
-| `FILENAME` | Get current playing filename / 获取当前播放文件名 |
-| `OPEN<file>` | Open specified video file / 打开指定视频文件 |
-| `QUIT` | Exit program / 退出程序 |
+Helper tools for VaM plugins.
 
 ---
 
-## Build / 编译
+## 工具列表 / Tools
 
-Requires Windows + .NET Framework 4.0+.
+### AudioExtractor — 音频提取启动器
 
-需要 Windows + .NET Framework 4.0+。
+从视频中提取音频的启动器程序，支持 3 种提取模式。FunSequencer 插件通过批处理调用此工具。
 
-**Option 1: Using batch scripts / 方法一：使用批处理**
+**双击打开 UI** 可配置提取模式和参数，配置保存到 `AudioExtractor.json`。
+
+| 模式 | 说明 | 输出 |
+|------|------|------|
+| 1 - Audio Only | FFmpeg 提取原始音频 | `seg.wav` |
+| 2 - Vocals + Background | Demucs 分离人声/背景 | `seg_people.wav`, `seg_background.wav` |
+| 3 - Role-Separated | 分角色提取（需 Python） | `seg_male.wav`, `seg_female.wav`, `seg_background.wav` |
+
+**CLI 用法：**
+```
+AudioExtractor.exe <video> <start_ms> <end_ms> <output.wav> [--mode N] [--hf_token T]
+```
+
+- 不传 `--mode` 时从 `AudioExtractor.json` 读取默认模式
+- 模式 2/3 需要配置 Python 脚本路径（通过 UI 设置）
+
+**编译：**
 ```
 cd AudioExtractor
 genaudioexe.bat
-
-cd PlayerBridge
-genbridgeexe.bat
-```
-
-**Option 2: Manual compile / 方法二：手动编译**
-```
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /out:AudioExtractor.exe AudioExtractor.cs
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /out:PlayerBridge.exe PlayerBridge.cs
 ```
 
 ---
 
-## CI / 自动构建
+### PY_AudioRoleExtractor — AI 分角色音频提取 (Python)
 
-GitHub Actions automatically compiles on every push. Download compiled exe files from the Actions page.
+使用 AI 模型从视频中提取男声、女声和背景音，输出与原始视频时间轴同步的 WAV 文件。
 
-GitHub Actions 会在每次 push 时自动编译，可在 Actions 页面下载编译好的 exe 文件。
+**功能：**
+- 自动识别男声/女声（固定 2 人场景）
+- Demucs 人声/背景分离
+- pyannote 说话人分离
+- librosa 音高分析判定性别
+- GPU 加速（有 NVIDIA 显卡时自动启用）
 
----
+**安装：**
+```
+cd PY_AudioRoleExtractor
+setup.bat
+```
 
-## License / 许可
-
-For educational and personal use only.
-
-仅供学习交流使用。
-# nb-VaMTools
-
-VaM (Virt-A-Mate) 插件辅助工具集。
-
-## 工具列表
-
-### AudioExtractor
-从视频中提取音频的命令行工具，用于 FunTimelineLite / FunSequencer 等插件的音频提取功能。
+**前提条件：**
+- Python 3.9+
+- FFmpeg（需加入 PATH）
+- HuggingFace 账号 + Token（免费）
+- 需接受以下模型协议：
+  - https://huggingface.co/pyannote/speaker-diarization-3.1
+  - https://huggingface.co/pyannote/segmentation
+  - https://huggingface.co/pyannote/speaker-diarization-community-1
 
 **用法：**
 ```
-AudioExtractor.exe <视频文件路径> <输出目录>
+run.bat video.mp4 0 60000 ./output segment1 --hf_token hf_xxxxx
 ```
 
-### PlayerBridge
-PotPlayer 远程控制桥接程序，通过 TCP 协议与 VaM 插件通信，控制 PotPlayer 播放/暂停/跳转等操作。
+详细说明见 [PY_AudioRoleExtractor/README.md](PY_AudioRoleExtractor/README.md)
+
+---
+
+### PlayerBridge — PotPlayer 桥接控制器
+
+PotPlayer 远程控制桥接程序，通过 TCP 协议与 VaM 插件通信。
 
 **TCP 端口：** 9876（默认）
 
 **支持命令：**
-- `PLAY` / `PAUSE` / `NEXT` / `PREV` — 播放控制
-- `SEEK<ms>` — 跳转到指定毫秒
-- `POSITION` — 获取当前播放位置
-- `FILENAME` — 获取当前播放文件名
-- `OPEN<file>` — 打开指定视频文件
-- `QUIT` — 退出程序
 
-## 编译
+| 命令 | 说明 |
+|------|------|
+| `PLAY` / `PAUSE` | 播放/暂停 |
+| `NEXT` / `PREV` | 下一个/上一个文件 |
+| `SEEK<ms>` | 跳转到指定毫秒 |
+| `POSITION` | 获取当前播放位置 |
+| `FILENAME` | 获取当前播放文件名 |
+| `OPEN<file>` | 打开指定视频文件 |
+| `QUIT` | 退出程序 |
 
-需要 Windows + .NET Framework 4.0+。
-
-**方法一：使用批处理**
+**编译：**
 ```
-cd AudioExtractor
-genaudioexe.bat
-
 cd PlayerBridge
 genbridgeexe.bat
 ```
 
-**方法二：手动编译**
-```
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /out:AudioExtractor.exe AudioExtractor.cs
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /out:PlayerBridge.exe PlayerBridge.cs
-```
+---
 
-## 自动构建
+## 自动构建 / CI
 
-GitHub Actions 会在每次 push 时自动编译，可在 Actions 页面下载编译好的 exe 文件。
+GitHub Actions 会在每次 push 时自动编译 AudioExtractor 和 PlayerBridge，可在 Actions 页面下载。
 
-## 许可
+---
 
-仅供学习交流使用。
+## 许可 / License
+
+仅供学习交流使用。For educational and personal use only.

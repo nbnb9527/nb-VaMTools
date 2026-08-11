@@ -9,3 +9,12 @@
 .vs/
 *.suo
 *.user
+
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# User-specific config (contains HF token)
+AudioExtractor.json

@@ -1,0 +1,11 @@
+# AudioRoleExtractor dependencies
+# Note: torch and torchaudio are installed separately in setup.bat
+# to support CUDA detection.
+
+demucs>=4.0.0
+pyannote.audio>=3.1.0
+librosa>=0.10.0
+soundfile>=0.12.0
+numpy>=1.24.0
+scipy>=1.10.0
+huggingface-hub>=0.20.0

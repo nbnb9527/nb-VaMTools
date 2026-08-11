@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+AudioRoleExtractor - Extract male voice, female voice, and background audio from video.
+
+Uses AI models to separate audio by speaker gender while maintaining timeline sync.
+Output: 3 WAV files (male, female, background) aligned with the original video.
+
+Pipeline:
+  Video -> FFmpeg extract -> Demucs (vocals/background) -> pyannote (speaker diarization)
+        -> pitch analysis (gender classification) -> 3 WAV output
+
+Usage:
+  python extract.py <video_path> <start_ms> <end_ms> <output_dir> <seg_name> [options]
+
+Options:
+  --hf_token TOKEN   HuggingFace token for model access
+  --device DEVICE    Force device: 'cuda' or 'cpu' (default: auto-detect)
+  --f0_threshold HZ  Pitch threshold for gender classification (default: 180)
+"""
+
+# Set HuggingFace mirror BEFORE any imports (for China users)
+import os
+if not os.environ.get("HF_ENDPOINT"):
+    os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+
+import argparse
+import sys
+import subprocess
+import tempfile
+import shutil
+import time
+import warnings
+import numpy as np
+
+# Suppress torchcodec/torch warnings (we use FFmpeg directly)
+warnings.filterwarnings("ignore", category=UserWarning)
+os.environ["TORCHCODEC_NO_AUTO_LOAD"] = "1"
+os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+
+# ============================================================
+# Utility functions
+# ============================================================
+
+def find_ffmpeg():
+    """Find FFmpeg executable."""
+    # Check PATH
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        return ffmpeg
+    # Check common locations on Windows
+    common = [
+        r"C:\ffmpeg\bin\ffmpeg.exe",
+        r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+        r"C:\Program Files (x86)\ffmpeg\bin\ffmpeg.exe",
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "ffmpeg", "bin", "ffmpeg.exe"),
+    ]
+    for p in common:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def log(msg):
+    """Print a log message."""
+    print(f"[AudioRoleExtractor] {msg}", flush=True)
+
+
+def log_error(msg):
+    """Print an error message."""
+    print(f"[AudioRoleExtractor] ERROR: {msg}", file=sys.stderr, flush=True)
+
+
+def format_time(seconds):
+    """Format seconds to MM:SS."""
+    m = int(seconds) // 60
+    s = seconds - m * 60
+    return f"{m:02d}:{s:05.2f}"
+
+
+# ============================================================
+# Step 1: Extract audio from video using FFmpeg
+# ============================================================
+
+def extract_audio(video_path, output_wav, start_ms=0, end_ms=None):
+    """Extract audio from video file using FFmpeg."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg not found. Please install FFmpeg and add to PATH.")
+
+    cmd = [ffmpeg, "-y", "-i", video_path]
+    if start_ms > 0:
+        cmd.extend(["-ss", f"{start_ms / 1000.0:.3f}"])
+    if end_ms is not None and end_ms > 0:
+        duration_sec = (end_ms - start_ms) / 1000.0
+        cmd.extend(["-t", f"{duration_sec:.3f}"])
+    cmd.extend(["-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "1", output_wav])
+
+    log(f"Extracting audio: {os.path.basename(video_path)}")
+    if start_ms > 0 or (end_ms and end_ms > 0):
+        log(f"  Range: {start_ms}ms - {end_ms}ms")
+
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"FFmpeg failed: {result.stderr[-500:]}")
+    if not os.path.isfile(output_wav):
+        raise RuntimeError("FFmpeg did not produce output file.")
+
+    file_size = os.path.getsize(output_wav)
+    log(f"  Audio extracted: {file_size // 1024} KB")
+    return output_wav
+
+
+# ============================================================
+# Step 2: Source separation with Demucs
+# ============================================================
+
+def separate_sources(audio_path, device):
+    """Use Demucs to separate vocals from background."""
+    import torch
+    import demucs.separate
+
+    log("Separating vocals from background (Demucs)...")
+    log(f"  Device: {device}")
+
+    # Demucs returns separated sources in a directory
+    # We use htdemucs model which separates into: drums, bass, other, vocals
+    # We only need vocals vs everything else (background = drums + bass + other)
+
+    out_dir = os.path.join(os.path.dirname(audio_path), "_demucs_output")
+    os.makedirs(out_dir, exist_ok=True)
+
+    demucs.separate.main([
+        "--two-stems", "vocals",  # Only separate vocals vs no_vocals
+        "-n", "htdemucs",
+        "--device", device,
+        "-o", out_dir,
+        audio_path,
+    ])
+
+    # Demucs output: out_dir/htdemucs/<filename>/vocals.wav and no_vocals.wav
+    stem_name = os.path.splitext(os.path.basename(audio_path))[0]
+    stem_dir = os.path.join(out_dir, "htdemucs", stem_name)
+
+    vocals_path = os.path.join(stem_dir, "vocals.wav")
+    no_vocals_path = os.path.join(stem_dir, "no_vocals.wav")
+
+    if not os.path.isfile(vocals_path):
+        raise RuntimeError(f"Demucs did not produce vocals.wav in {stem_dir}")
+    if not os.path.isfile(no_vocals_path):
+        raise RuntimeError(f"Demucs did not produce no_vocals.wav in {stem_dir}")
+
+    log("  Vocals and background separated.")
+    return vocals_path, no_vocals_path
+
+
+# ============================================================
+# Step 3: Speaker diarization with pyannote
+# ============================================================
+
+def diarize_speakers(audio_path, hf_token, device):
+    """Use pyannote.audio to identify who speaks when (2 speakers)."""
+    from pyannote.audio import Pipeline
+    from huggingface_hub import snapshot_download
+
+    log("Running speaker diarization (pyannote)...")
+    log(f"  Device: {device}")
+
+    # Pre-download model files via mirror to avoid direct huggingface.co access
+    model_id = "pyannote/speaker-diarization-3.1"
+    pipeline = None
+
+    # 1. Try offline first (models already cached) - instant, no network
+    try:
+        snapshot_download(
+            repo_id="pyannote/speaker-diarization-community-1",
+            local_files_only=True,
+            token=hf_token,
+        )
+        model_path = snapshot_download(
+            repo_id=model_id,
+            local_files_only=True,
+            token=hf_token,
+        )
+        log(f"  Model loaded from cache: {model_path}")
+        pipeline = Pipeline.from_pretrained(model_path)
+    except Exception:
+        pass
+
+    # 2. If not cached, download via mirror
+    if pipeline is None:
+        log(f"  Downloading model (mirror)...")
+        try:
+            snapshot_download(
+                repo_id="pyannote/speaker-diarization-community-1",
+                token=hf_token,
+                endpoint=os.environ.get("HF_ENDPOINT")
+            )
+            model_path = snapshot_download(
+                repo_id=model_id,
+                token=hf_token,
+                endpoint=os.environ.get("HF_ENDPOINT")
+            )
+            log(f"  Model cached at: {model_path}")
+            pipeline = Pipeline.from_pretrained(model_path)
+        except Exception as e:
+            log(f"  Mirror download failed: {e}")
+
+    # 3. Last resort: direct download from huggingface.co
+    if pipeline is None:
+        log(f"  Trying direct download...")
+        try:
+            pipeline = Pipeline.from_pretrained(model_id, token=hf_token)
+        except TypeError:
+            pipeline = Pipeline.from_pretrained(model_id, use_auth_token=hf_token)
+
+    if device == "cuda":
+        import torch
+        pipeline.to(torch.device("cuda"))
+
+    # Load audio manually to avoid torchcodec dependency
+    import soundfile as sf
+    import torch
+    data, sample_rate = sf.read(audio_path, dtype='float32')
+    if data.ndim == 1:
+        waveform = torch.from_numpy(data).unsqueeze(0)  # mono -> (1, time)
+    else:
+        waveform = torch.from_numpy(data).T  # (channels, time)
+    audio_input = {"waveform": waveform, "sample_rate": sample_rate}
+
+    diarization = pipeline(audio_input, num_speakers=2)
+
+    # New pyannote returns DiarizeOutput, extract actual diarization
+    if hasattr(diarization, 'speaker_diarization'):
+        diarization = diarization.speaker_diarization
+
+    # Parse results into list of (start, end, speaker_id)
+    segments = []
+    for turn, _, speaker in diarization.itertracks(yield_label=True):
+        segments.append((turn.start, turn.end, speaker))
+
+    log(f"  Found {len(segments)} speech segments")
+    speakers = set(s for _, _, s in segments)
+    for spk in sorted(speakers):
+        total = sum(e - s for s, e, sp in segments if sp == spk)
+        log(f"    {spk}: {format_time(total)} total")
+
+    return segments
+
+
+# ============================================================
+# Step 4: Gender classification by pitch analysis
+# ============================================================
+
+def classify_gender(vocals_path, segments, f0_threshold):
+    """Classify each speaker as male or female by analyzing pitch (F0)."""
+    import librosa
+
+    log("Classifying speaker gender by pitch analysis...")
+
+    # Load vocals audio
+    y, sr = librosa.load(vocals_path, sr=None)
+
+    # For each speaker, collect F0 values from their segments
+    speaker_f0s = {}
+    for start, end, speaker in segments:
+        # Extract segment
+        start_sample = int(start * sr)
+        end_sample = int(end * sr)
+        segment = y[start_sample:end_sample]
+
+        # Skip very short segments (< 0.3s)
+        if len(segment) < sr * 0.3:
+            continue
+
+        # Compute F0 using pyin
+        f0, voiced_flag, voiced_probs = librosa.pyin(
+            segment,
+            fmin=librosa.note_to_hz("C2"),   # ~65 Hz
+            fmax=librosa.note_to_hz("C6"),   # ~1047 Hz
+            sr=sr
+        )
+
+        # Only use voiced frames
+        f0_voiced = f0[voiced_flag] if voiced_flag is not None else f0[~np.isnan(f0)]
+        f0_voiced = f0_voiced[~np.isnan(f0_voiced)]
+
+        if len(f0_voiced) > 0:
+            if speaker not in speaker_f0s:
+                speaker_f0s[speaker] = []
+            speaker_f0s[speaker].extend(f0_voiced.tolist())
+
+    # Classify each speaker
+    speaker_gender = {}
+    for speaker in sorted(speaker_f0s.keys()):
+        f0s = speaker_f0s[speaker]
+        if len(f0s) == 0:
+            log(f"  WARNING: No voiced frames for {speaker}, defaulting to male")
+            speaker_gender[speaker] = "male"
+            continue
+
+        mean_f0 = np.mean(f0s)
+        median_f0 = np.median(f0s)
+        gender = "male" if median_f0 < f0_threshold else "female"
+        speaker_gender[speaker] = gender
+        log(f"  {speaker}: median F0 = {median_f0:.1f} Hz -> {gender}")
+
+    # Verify we have both genders
+    genders_found = set(speaker_gender.values())
+    if "male" not in genders_found:
+        log("  WARNING: No male speaker detected. Check --f0_threshold if result is wrong.")
+    if "female" not in genders_found:
+        log("  WARNING: No female speaker detected. Check --f0_threshold if result is wrong.")
+
+    return speaker_gender
+
+
+# ============================================================
+# Step 5: Generate output WAV files
+# ============================================================
+
+def generate_outputs(vocals_path, no_vocals_path, segments, speaker_gender, output_dir, base_name):
+    """Generate 4 WAV files: male, female, people (all vocals), background."""
+    import soundfile as sf
+
+    log("Generating output WAV files...")
+
+    # Load vocals audio
+    vocals_data, sr = sf.read(vocals_path)
+    total_samples = len(vocals_data)
+
+    # Create tracks (start with silence)
+    male_track = np.zeros_like(vocals_data)
+    female_track = np.zeros_like(vocals_data)
+    people_track = np.zeros_like(vocals_data)  # all human voices
+
+    # Map speaker to gender
+    male_speakers = [s for s, g in speaker_gender.items() if g == "male"]
+    female_speakers = [s for s, g in speaker_gender.items() if g == "female"]
+
+    # Fill in speech segments
+    for start, end, speaker in segments:
+        start_sample = int(start * sr)
+        end_sample = min(int(end * sr), total_samples)
+        start_sample = max(0, start_sample)
+
+        if start_sample >= end_sample:
+            continue
+
+        segment_data = vocals_data[start_sample:end_sample]
+
+        # Always add to people track
+        people_track[start_sample:end_sample] = segment_data
+
+        if speaker in male_speakers:
+            male_track[start_sample:end_sample] = segment_data
+        elif speaker in female_speakers:
+            female_track[start_sample:end_sample] = segment_data
+
+    # Load background audio
+    bg_data, bg_sr = sf.read(no_vocals_path)
+    if bg_sr != sr:
+        # Resample if needed (shouldn't happen since both come from Demucs)
+        import librosa
+        bg_data = librosa.resample(bg_data, orig_sr=bg_sr, target_sr=sr)
+
+    # Ensure same length
+    min_len = min(len(male_track), len(female_track), len(people_track), len(bg_data))
+    male_track = male_track[:min_len]
+    female_track = female_track[:min_len]
+    people_track = people_track[:min_len]
+    bg_data = bg_data[:min_len]
+
+    # Write output files
+    male_path = os.path.join(output_dir, f"{base_name}_male.wav")
+    female_path = os.path.join(output_dir, f"{base_name}_female.wav")
+    people_path = os.path.join(output_dir, f"{base_name}_people.wav")
+    bg_path = os.path.join(output_dir, f"{base_name}_background.wav")
+
+    sf.write(male_path, male_track, sr, subtype="PCM_16")
+    sf.write(female_path, female_track, sr, subtype="PCM_16")
+    sf.write(people_path, people_track, sr, subtype="PCM_16")
+    sf.write(bg_path, bg_data, sr, subtype="PCM_16")
+
+    duration = min_len / sr
+    log(f"  Male voice:      {os.path.basename(male_path)} ({format_time(duration)})")
+    log(f"  Female voice:    {os.path.basename(female_path)} ({format_time(duration)})")
+    log(f"  People (all):    {os.path.basename(people_path)} ({format_time(duration)})")
+    log(f"  Background:      {os.path.basename(bg_path)} ({format_time(duration)})")
+
+    return male_path, female_path, people_path, bg_path
+
+
+# ============================================================
+# Main pipeline
+# ============================================================
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Extract male voice, female voice, and background from video.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python extract.py video.mp4 0 60000 ./output segment1 --hf_token hf_xxxxx
+  python extract.py video.mp4 5000 30000 ./output myseg --device cpu
+        """
+    )
+    parser.add_argument("video_path", help="Path to the video file")
+    parser.add_argument("start_ms", type=int, help="Start time in milliseconds")
+    parser.add_argument("end_ms", type=int, help="End time in milliseconds")
+    parser.add_argument("output_dir", help="Output directory for WAV files")
+    parser.add_argument("seg_name", help="Segment name, used as prefix for output files")
+    parser.add_argument("--hf_token", type=str, default=None,
+                        help="HuggingFace token (or set HF_TOKEN env var)")
+    parser.add_argument("--device", type=str, default=None,
+                        help="Force device: 'cuda' or 'cpu' (default: auto)")
+    parser.add_argument("--f0_threshold", type=float, default=180.0,
+                        help="Pitch threshold for gender classification in Hz (default: 180)")
+
+    args = parser.parse_args()
+
+    # Validate inputs
+    if not os.path.isfile(args.video_path):
+        log_error(f"Video file not found: {args.video_path}")
+        sys.exit(1)
+
+    if args.end_ms <= args.start_ms:
+        log_error("end_ms must be greater than start_ms")
+        sys.exit(1)
+
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    # Get HuggingFace token
+    hf_token = args.hf_token or os.environ.get("HF_TOKEN")
+    if not hf_token:
+        log_error("HuggingFace token required for pyannote models.")
+        log_error("Set HF_TOKEN environment variable or use --hf_token argument.")
+        log_error("Get your token at: https://huggingface.co/settings/tokens")
+        sys.exit(1)
+
+    # Auto-detect device
+    if args.device:
+        device = args.device
+    else:
+        import torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        if device == "cpu" and torch.cuda.is_available() is False:
+            # Check if NVIDIA GPU exists but CUDA wasn't installed
+            try:
+                subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                               capture_output=True, check=True)
+                log("WARNING: NVIDIA GPU detected but PyTorch CUDA not available.")
+                log("  Reinstall PyTorch with CUDA: pip install torch torchaudio")
+            except Exception:
+                pass  # No NVIDIA GPU, CPU is correct
+
+    log(f"=== AudioRoleExtractor ===")
+    log(f"Video: {args.video_path}")
+    log(f"Range: {args.start_ms}ms - {args.end_ms}ms")
+    log(f"Segment: {args.seg_name}")
+    log(f"Output: {args.output_dir}")
+    log(f"Device: {device}")
+    start_time = time.time()
+
+    # Create temp directory for intermediate files
+    temp_dir = tempfile.mkdtemp(prefix="audiorextract_")
+    try:
+        # Step 1: Extract audio
+        audio_path = os.path.join(temp_dir, "full_audio.wav")
+        extract_audio(args.video_path, audio_path, args.start_ms, args.end_ms)
+
+        # Step 2: Separate vocals from background
+        vocals_path, no_vocals_path = separate_sources(audio_path, device)
+
+        # Step 3: Speaker diarization
+        segments = diarize_speakers(vocals_path, hf_token, device)
+        if len(segments) == 0:
+            log_error("No speech segments detected. The video may not contain speech.")
+            sys.exit(2)
+
+        # Step 4: Gender classification
+        speaker_gender = classify_gender(vocals_path, segments, args.f0_threshold)
+
+        # Step 5: Generate output files
+        base_name = args.seg_name
+
+        male_path, female_path, people_path, bg_path = generate_outputs(
+            vocals_path, no_vocals_path, segments, speaker_gender,
+            args.output_dir, base_name
+        )
+
+        elapsed = time.time() - start_time
+        log(f"=== Done in {elapsed:.1f}s ===")
+        log(f"Output files:")
+        log(f"  {male_path}")
+        log(f"  {female_path}")
+        log(f"  {people_path}")
+        log(f"  {bg_path}")
+
+    finally:
+        # Clean up temp directory
+        try:
+            shutil.rmtree(temp_dir)
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
