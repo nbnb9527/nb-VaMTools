@@ -19,7 +19,7 @@ jobs:
       shell: cmd
       run: |
         cd AudioExtractor
-        C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /out:AudioExtractor.exe AudioExtractor.cs
+        C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:AudioExtractor.exe AudioExtractor.cs
 
     - name: Build PlayerBridge
       shell: cmd
