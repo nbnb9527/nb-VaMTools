@@ -1,10 +1,10 @@
 // AudioExtractor.cs - Extract audio from video with optional AI voice separation
-// Mode 1: Audio only (FFmpeg) -> seg.wav
-// Mode 2: Vocals + Background (Python) -> seg_people.wav, seg_background.wav
-// Mode 3: Role-separated + Background (Python) -> seg_male.wav, seg_female.wav, seg_background.wav
+// Mode 1: Audio only (FFmpeg) -> seg.ogg
+// Mode 2: Vocals + Background (Python) -> seg.ogg, seg_people.ogg, seg_background.ogg
+// Mode 3: Role-separated + Background (Python) -> seg.ogg, seg_male.ogg, seg_female.ogg, seg_background.ogg
 //
 // UI mode: double-click to open settings dialog
-// CLI mode: AudioExtractor.exe <video> <start_ms> <end_ms> <output.wav> [--mode N]
+// CLI mode: AudioExtractor.exe <video> <start_ms> <end_ms> <output.ogg> [--mode N]
 //
 // Compile: csc /out:AudioExtractor.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll AudioExtractor.cs
 
@@ -118,17 +118,17 @@ class AudioExtractor
 
         if (args.Length < 4)
         {
-            Console.Error.WriteLine("Usage: AudioExtractor.exe <video> <start_ms> <end_ms> <output.wav> [--mode N] [--hf_token T]");
+            Console.Error.WriteLine("Usage: AudioExtractor.exe <video> <start_ms> <end_ms> <output.ogg> [--mode N] [--hf_token T]");
             return 1;
         }
 
         string videoPath = args[0];
         long startMs = long.Parse(args[1]);
         long endMs = long.Parse(args[2]);
-        // 4th arg is output WAV path - derive output_dir and seg_name from it
-        string wavPath = args[3];
-        string outputDir = Path.GetDirectoryName(wavPath);
-        string segName = Path.GetFileNameWithoutExtension(wavPath);
+        // 4th arg is output path - derive output_dir and seg_name from it
+        string outPath = args[3];
+        string outputDir = Path.GetDirectoryName(outPath);
+        string segName = Path.GetFileNameWithoutExtension(outPath);
 
         if (mode >= 2)
         {
@@ -192,15 +192,15 @@ class AudioExtractor
         }
     }
 
-    // Mode 1: FFmpeg audio extraction
+    // Mode 1: FFmpeg audio extraction -> OGG
     int ExtractAudioOnly(string videoPath, long startMs, long endMs, string outputDir, string segName, bool verbose)
     {
-        string outputPath = Path.Combine(outputDir, segName + ".wav");
+        string outputPath = Path.Combine(outputDir, segName + ".ogg");
         double startSec = startMs / 1000.0;
         double durationSec = (endMs - startMs) / 1000.0;
 
         string ffmpegArgs = string.Format(
-            "-y -ss {0:F3} -i \"{1}\" -t {2:F3} -vn -acodec pcm_s16le -ar 44100 -ac 2 \"{3}\"",
+            "-y -ss {0:F3} -i \"{1}\" -t {2:F3} -vn -acodec libvorbis -q:a 3 -ar 22050 -ac 1 \"{3}\"",
             startSec, videoPath, durationSec, outputPath);
 
         string ffmpeg = FindFFmpeg();
@@ -230,7 +230,7 @@ class AudioExtractor
         string extractPy = Path.Combine(scriptDir, "extract.py");
         if (!File.Exists(extractPy)) { Console.Error.WriteLine("ERROR: extract.py not found at: " + extractPy); return 13; }
 
-        string args = string.Format("\"{0}\" {1} {2} \"{3}\" \"{4}\" --hf_token {5}",
+        string args = string.Format("\"{0}\" {1} {2} \"{3}\" \"{4}\" --mode 2 --hf_token {5}",
             videoPath, startMs, endMs, outputDir, segName, hfToken ?? cfg.hfToken);
 
         if (verbose) Console.WriteLine("  Python: " + python);
@@ -240,13 +240,15 @@ class AudioExtractor
         if (rc != 0) { Console.Error.WriteLine("ERROR: Python script failed (code " + rc + ")"); return rc; }
 
         // Verify outputs
-        string people = Path.Combine(outputDir, segName + "_people.wav");
-        string bg = Path.Combine(outputDir, segName + "_background.wav");
-        if (!File.Exists(people) || !File.Exists(bg))
+        string segOgg = Path.Combine(outputDir, segName + ".ogg");
+        string people = Path.Combine(outputDir, segName + "_people.ogg");
+        string bg = Path.Combine(outputDir, segName + "_background.ogg");
+        if (!File.Exists(segOgg) || !File.Exists(people) || !File.Exists(bg))
         {
             Console.Error.WriteLine("ERROR: Expected output files not found");
             return 8;
         }
+        Console.WriteLine("SUCCESS: " + segOgg);
         Console.WriteLine("SUCCESS: " + people);
         Console.WriteLine("SUCCESS: " + bg);
         return 0;
@@ -266,7 +268,7 @@ class AudioExtractor
         string extractPy = Path.Combine(scriptDir, "extract.py");
         if (!File.Exists(extractPy)) { Console.Error.WriteLine("ERROR: extract.py not found at: " + extractPy); return 13; }
 
-        string args = string.Format("\"{0}\" {1} {2} \"{3}\" \"{4}\" --hf_token {5}",
+        string args = string.Format("\"{0}\" {1} {2} \"{3}\" \"{4}\" --mode 3 --hf_token {5}",
             videoPath, startMs, endMs, outputDir, segName, hfToken ?? cfg.hfToken);
 
         if (verbose) Console.WriteLine("  Python: " + python);
@@ -275,14 +277,16 @@ class AudioExtractor
         int rc = RunProcess(python, "\"" + extractPy + "\" " + args);
         if (rc != 0) { Console.Error.WriteLine("ERROR: Python script failed (code " + rc + ")"); return rc; }
 
-        string male = Path.Combine(outputDir, segName + "_male.wav");
-        string female = Path.Combine(outputDir, segName + "_female.wav");
-        string bg = Path.Combine(outputDir, segName + "_background.wav");
-        if (!File.Exists(male) || !File.Exists(female) || !File.Exists(bg))
+        string segOgg = Path.Combine(outputDir, segName + ".ogg");
+        string male = Path.Combine(outputDir, segName + "_male.ogg");
+        string female = Path.Combine(outputDir, segName + "_female.ogg");
+        string bg = Path.Combine(outputDir, segName + "_background.ogg");
+        if (!File.Exists(segOgg) || !File.Exists(male) || !File.Exists(female) || !File.Exists(bg))
         {
             Console.Error.WriteLine("ERROR: Expected output files not found");
             return 8;
         }
+        Console.WriteLine("SUCCESS: " + segOgg);
         Console.WriteLine("SUCCESS: " + male);
         Console.WriteLine("SUCCESS: " + female);
         Console.WriteLine("SUCCESS: " + bg);
@@ -342,8 +346,45 @@ class AudioExtractor
     static string FindVenvPython(string scriptDir)
     {
         if (string.IsNullOrEmpty(scriptDir)) return null;
-        string venvPython = Path.Combine(scriptDir, @"venv\Scripts\python.exe");
-        return File.Exists(venvPython) ? venvPython : null;
+        string venvDir = Path.Combine(scriptDir, "venv");
+        string venvPython = Path.Combine(venvDir, @"Scripts\python.exe");
+        string pyvenvCfg = Path.Combine(venvDir, "pyvenv.cfg");
+
+        if (!File.Exists(venvPython)) return null;
+        if (!File.Exists(pyvenvCfg))
+        {
+            Console.Error.WriteLine("WARNING: venv is broken (pyvenv.cfg missing). Falling back to system Python.");
+            return null;
+        }
+
+        // Validate pyvenv.cfg: check that the 'home' path actually exists
+        try
+        {
+            string[] lines = File.ReadAllLines(pyvenvCfg);
+            string homePath = null;
+            foreach (string line in lines)
+            {
+                string trimmed = line.Trim();
+                if (trimmed.StartsWith("home", StringComparison.OrdinalIgnoreCase))
+                {
+                    int eq = trimmed.IndexOf('=');
+                    if (eq >= 0) homePath = trimmed.Substring(eq + 1).Trim();
+                }
+            }
+            if (homePath != null && !Directory.Exists(homePath))
+            {
+                Console.Error.WriteLine("WARNING: venv is broken (home path not found: " + homePath + ").");
+                Console.Error.WriteLine("  Please delete the venv folder and re-run setup.bat to recreate it.");
+                return null;
+            }
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine("WARNING: Cannot read pyvenv.cfg: " + e.Message);
+            return null;
+        }
+
+        return venvPython;
     }
 
     static string FindPython()
@@ -406,9 +447,9 @@ class AudioExtractor
 
             // Mode selection
             AddLabel(panel, "Extraction Mode:", ref y);
-            _rb1 = new RadioButton { Text = "1. Audio Only  (FFmpeg -> seg.wav)", Checked = true, Location = new Point(5, y), AutoSize = true };
-            _rb2 = new RadioButton { Text = "2. Vocals + Background  (seg_people.wav, seg_background.wav)", Location = new Point(5, y += 24), AutoSize = true };
-            _rb3 = new RadioButton { Text = "3. Role-Separated  (seg_male.wav, seg_female.wav, seg_background.wav)", Location = new Point(5, y += 24), AutoSize = true };
+            _rb1 = new RadioButton { Text = "1. Audio Only  -> seg.ogg", Checked = true, Location = new Point(5, y), AutoSize = true };
+            _rb2 = new RadioButton { Text = "2. Vocals + Background  -> seg + _people + _background", Location = new Point(5, y += 24), AutoSize = true };
+            _rb3 = new RadioButton { Text = "3. Role-Separated  -> seg + _male + _female + _bg", Location = new Point(5, y += 24), AutoSize = true };
             panel.Controls.AddRange(new Control[] { _rb1, _rb2, _rb3 });
             _rb1.CheckedChanged += (s, e) => UpdateModeUI();
             _rb2.CheckedChanged += (s, e) => UpdateModeUI();

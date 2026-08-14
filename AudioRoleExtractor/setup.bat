@@ -38,10 +38,18 @@ echo   Python %PYVER% found at: %PYTHON_CMD%
 REM Create virtual environment
 echo.
 echo [2/4] Creating virtual environment...
-if exist "venv\Scripts\activate.bat" (
-    echo   Virtual environment already exists.
+if not exist "venv\Scripts\activate.bat" goto :create_venv
+
+REM Validate existing venv by trying to run python
+venv\Scripts\python.exe --version >nul 2>&1
+if %ERRORLEVEL% equ 0 (
+    echo   Virtual environment already exists and is valid.
     goto :venv_done
 )
+echo   WARNING: Existing venv is broken! Recreating...
+rmdir /s /q venv
+
+:create_venv
 if exist "venv" rmdir /s /q venv
 "%PYTHON_CMD%" -m venv venv
 if errorlevel 1 (
